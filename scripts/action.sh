@@ -37,16 +37,19 @@ case "$CATEGORY" in
     ;;
 esac
 
-is_safe_home_path() {
-  local raw="$1"
-  [ -n "$raw" ] || return 1
-  local resolved
-  resolved=$(realpath -m "$raw" 2>/dev/null) || return 1
-  [ "$resolved" != "$HOME_REAL" ] || return 1
-  case "$resolved" in
-    "$HOME_REAL"/*) return 0 ;;
-    *) return 1 ;;
-  esac
+# Safe fd-pinned, scan-identity-verified filesystem cleanup helper (scripts/safe_fs.py).
+# Never deletes by raw pathname; verifies O_NOFOLLOW path under $HOME + (dev, ino, type, mtimeNs).
+safe_fs_delete() {
+  local mode="$1" item_json="$2" kind="${3:-}"
+  local out
+  if out=$(python3 "$SCRIPT_DIR/safe_fs.py" "$mode" "$item_json" "$kind" 2>&1); then
+    return 0
+  else
+    local err_msg
+    err_msg=$(jq -r '.error // empty' <<<"$out" 2>/dev/null || true)
+    printf '%s' "${err_msg:-${out:-Safe cleanup refused}}"
+    return 1
+  fi
 }
 
 # Open / Reveal item location in file manager without deleting anything
@@ -130,19 +133,20 @@ build_preview_command() {
   esac
 }
 
-mapfile -t ITEM_ROWS < <(jq -rc '.[] | [(.id // ""), (.path // ""), (.kind // ""), (.name // ""), (.sizeBytes // 0 | tostring)] | @tsv' <<<"$PAYLOAD" 2>/dev/null)
+mapfile -t ITEM_JSONS < <(jq -rc '.[]' <<<"$PAYLOAD" 2>/dev/null)
 
-if [ "${#ITEM_ROWS[@]}" -eq 0 ]; then
+if [ "${#ITEM_JSONS[@]}" -eq 0 ]; then
   jq -cn '{ok:false, succeeded:[], failed:[], commands:[], freedBytes:0, summary:"No items selected."}'
   exit 0
 fi
 
-# Preview modes (dry-run — returns exact bash commands without executing anything)
+# Preview modes (dry-run — returns exact commands without executing anything)
 if [ "$ACTION" = "preview-remove" ] || [ "$ACTION" = "preview-remove-permanent" ]; then
   real_act="${ACTION#preview-}"
   cmds='[]'
-  for row in "${ITEM_ROWS[@]}"; do
-    IFS=$'\t' read -r _id path kind _name _sz <<<"$row"
+  for item_json in "${ITEM_JSONS[@]}"; do
+    path=$(jq -r '.path // ""' <<<"$item_json")
+    kind=$(jq -r '.kind // ""' <<<"$item_json")
     c=$(build_preview_command "$CATEGORY" "$real_act" "$path" "$kind")
     cmds=$(jq -c --arg c "$c" '. + [$c]' <<<"$cmds")
   done
@@ -168,8 +172,9 @@ add_fail() {
 if [ "$ACTION" = "keep" ]; then
   ts=$(date +%s)
   touch "$KEPT_FILE"
-  for row in "${ITEM_ROWS[@]}"; do
-    IFS=$'\t' read -r id _path _kind name _sz <<<"$row"
+  for item_json in "${ITEM_JSONS[@]}"; do
+    id=$(jq -r '.id // ""' <<<"$item_json")
+    name=$(jq -r '.name // ""' <<<"$item_json")
     [ -n "$id" ] || continue
     if ! grep -Fqx "$(printf '%s\t%s' "$CATEGORY" "$id")" <(cut -f1,2 "$KEPT_FILE" 2>/dev/null); then
       printf '%s\t%s\t%s\t%s\n' "$CATEGORY" "$id" "$ts" "${name//$'\t'/ }" >> "$KEPT_FILE"
@@ -187,50 +192,30 @@ pacman_pkgs=()
 pacman_ids=()
 pacman_sizes=()
 
-for row in "${ITEM_ROWS[@]}"; do
-  IFS=$'\t' read -r id path kind name sz <<<"$row"
+for item_json in "${ITEM_JSONS[@]}"; do
+  id=$(jq -r '.id // ""' <<<"$item_json")
+  path=$(jq -r '.path // ""' <<<"$item_json")
+  kind=$(jq -r '.kind // ""' <<<"$item_json")
+  name=$(jq -r '.name // ""' <<<"$item_json")
+  sz=$(jq -r '.sizeBytes // 0 | tostring' <<<"$item_json")
   [ -n "$id" ] || continue
 
   case "$CATEGORY" in
     large-files|projects|build-artifacts)
-      if ! is_safe_home_path "$path"; then
-        add_fail "$id" "Refused: path is outside home directory"
-        continue
-      fi
-      if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-        add_ok "$id" "$sz"; continue
-      fi
-      if [ "$ACTION" = "remove" ]; then
-        if err=$(gio trash -- "$path" 2>&1); then add_ok "$id" "$sz"
-        else add_fail "$id" "${err:-Failed to move to Trash}"; fi
+      if err=$(safe_fs_delete "$ACTION" "$item_json" "$kind"); then
+        add_ok "$id" "$sz"
       else
-        if err=$(rm -rf -- "$path" 2>&1); then add_ok "$id" "$sz"
-        else add_fail "$id" "${err:-Failed to permanently delete}"; fi
+        add_fail "$id" "${err:-Safe cleanup refused}"
       fi
       ;;
 
     downloads-trash)
-      if ! is_safe_home_path "$path"; then
-        add_fail "$id" "Refused: path is outside home directory"
-        continue
-      fi
-      if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-        add_ok "$id" "$sz"; continue
-      fi
-      if [ "$kind" = "trash-item" ] || [ "$ACTION" = "remove-permanent" ]; then
-        # Also remove matching .trashinfo file if purging from Trash
-        if err=$(rm -rf -- "$path" 2>&1); then
-          if [ "$kind" = "trash-item" ]; then
-            tinfo="$HOME_REAL/.local/share/Trash/info/$(basename "$path").trashinfo"
-            [ -f "$tinfo" ] && rm -f -- "$tinfo" 2>/dev/null || true
-          fi
-          add_ok "$id" "$sz"
-        else
-          add_fail "$id" "${err:-Failed to delete}"
-        fi
+      eff_mode="$ACTION"
+      [ "$kind" = "trash-item" ] && eff_mode="remove-permanent"
+      if err=$(safe_fs_delete "$eff_mode" "$item_json" "$kind"); then
+        add_ok "$id" "$sz"
       else
-        if err=$(gio trash -- "$path" 2>&1); then add_ok "$id" "$sz"
-        else add_fail "$id" "${err:-Failed to move to Trash}"; fi
+        add_fail "$id" "${err:-Safe cleanup refused}"
       fi
       ;;
 
@@ -316,15 +301,10 @@ for row in "${ITEM_ROWS[@]}"; do
         if err=$(ollama rm "$path" 2>&1); then add_ok "$id" "$sz"
         else add_fail "$id" "$err"; fi
       else
-        if ! is_safe_home_path "$path"; then
-          add_fail "$id" "Refused: cache path outside home"; continue
-        fi
-        if [ "$ACTION" = "remove" ]; then
-          if err=$(gio trash -- "$path" 2>&1); then add_ok "$id" "$sz"
-          else add_fail "$id" "$err"; fi
+        if err=$(safe_fs_delete "$ACTION" "$item_json" "$kind"); then
+          add_ok "$id" "$sz"
         else
-          if err=$(rm -rf -- "$path" 2>&1); then add_ok "$id" "$sz"
-          else add_fail "$id" "$err"; fi
+          add_fail "$id" "${err:-Safe cleanup refused}"
         fi
       fi
       ;;
@@ -361,15 +341,10 @@ for row in "${ITEM_ROWS[@]}"; do
         if err=$(bash -lc "$run_cmd" 2>&1); then add_ok "$id" "$sz"
         else add_fail "$id" "$err"; fi
       else
-        if ! is_safe_home_path "$path"; then
-          add_fail "$id" "Custom target needs a remove command or a home path"; continue
-        fi
-        if [ "$ACTION" = "remove" ]; then
-          if err=$(gio trash -- "$path" 2>&1); then add_ok "$id" "$sz"
-          else add_fail "$id" "$err"; fi
+        if err=$(safe_fs_delete "$ACTION" "$item_json" "$kind"); then
+          add_ok "$id" "$sz"
         else
-          if err=$(rm -rf -- "$path" 2>&1); then add_ok "$id" "$sz"
-          else add_fail "$id" "$err"; fi
+          add_fail "$id" "${err:-Custom target needs a remove command or a verified home path}"
         fi
       fi
       ;;
@@ -389,11 +364,8 @@ if [ "${#pacman_pkgs[@]}" -gt 0 ]; then
       pid="${pacman_ids[$i]}"
       psz="${pacman_sizes[$i]}"
       if [ "$ACTION" = "remove-permanent" ]; then
-        for sub in ".config/$pkg" ".cache/$pkg"; do
-          target="$HOME_REAL/$sub"
-          if [ -d "$target" ] && is_safe_home_path "$target"; then
-            rm -rf -- "$target" 2>/dev/null || true
-          fi
+        for sub in ".config" ".cache"; do
+          python3 "$SCRIPT_DIR/safe_fs.py" remove-app-dir "$sub" "$pkg" >/dev/null 2>&1 || true
         done
       fi
       add_ok "$pid" "$psz"

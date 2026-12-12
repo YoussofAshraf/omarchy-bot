@@ -18,7 +18,8 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/stale-bot"
 KEPT_FILE="$STATE_DIR/kept.tsv"
 mkdir -p "$STATE_DIR"
 
-python3 - "$MODE" "$CATEGORY" "$ARG3" "$ARG4" "$KEPT_FILE" <<'PYEOF'
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 - "$MODE" "$CATEGORY" "$ARG3" "$ARG4" "$KEPT_FILE" "$SCRIPT_DIR" <<'PYEOF'
 import hashlib, json, os, re, shlex, signal, subprocess, sys, time
 
 mode = sys.argv[1]
@@ -26,6 +27,9 @@ category = sys.argv[2]
 arg3 = sys.argv[3]
 arg4 = sys.argv[4]
 kept_file = sys.argv[5]
+script_dir = sys.argv[6]
+sys.path.insert(0, script_dir)
+import safe_fs
 home = os.path.expanduser("~")
 now = int(time.time())
 
@@ -410,6 +414,9 @@ def scan_doc_duplicates():
                 orig_rel = fgrp[0][0].replace(home, "~", 1)
                 for dup_path, mt in fgrp[1:]:
                     age_d = max(0, (now - mt) // 86400)
+                    ident = safe_fs.capture_identity(dup_path)
+                    if ident is None:
+                        continue
                     items.append({
                         "id": dup_path,
                         "name": os.path.basename(dup_path),
@@ -419,7 +426,8 @@ def scan_doc_duplicates():
                         "sizeBytes": sz,
                         "ageDays": age_d,
                         "lastUsed": time.strftime("%Y-%m-%d", time.localtime(mt)),
-                        "kind": "duplicate"
+                        "kind": "duplicate",
+                        "fsIdentity": ident
                     })
                     if len(items) >= 150:
                         break
@@ -618,9 +626,9 @@ for it in items:
             succeeded.append(iid)
 
         elif category == "doc-duplicates":
-            if not is_safe_home(p): raise ValueError("Path outside home")
-            cmd = ["rm", "-rf", "--", p] if action == "remove-permanent" else ["gio", "trash", "--", p]
-            subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+            ok_del, msg_del = safe_fs.safe_delete_item(it, action, kind)
+            if not ok_del:
+                raise ValueError(msg_del)
             succeeded.append(iid); freed_bytes += sz
 
         elif category == "doc-health":

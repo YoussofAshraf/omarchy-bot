@@ -1135,18 +1135,22 @@ PYEOF
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+run_stamped() {
+  "$@" | python3 "$SCRIPT_DIR/safe_fs.py" stamp-scan
+}
+
 case "$CATEGORY" in
-  large-files)       scan_large_files ;;
+  large-files)       run_stamped scan_large_files ;;
   apps)              scan_apps ;;
   docker-images)     scan_docker_images ;;
   docker-containers) scan_docker_containers ;;
   docker-volumes)    scan_docker_volumes ;;
-  projects)          scan_projects ;;
+  projects)          run_stamped scan_projects ;;
   omarchy-plugins)   scan_omarchy_plugins ;;
-  build-artifacts)   scan_build_artifacts ;;
-  dev-caches)        scan_dev_caches ;;
-  downloads-trash)   scan_downloads_trash ;;
+  build-artifacts)   run_stamped scan_build_artifacts ;;
+  dev-caches)        run_stamped scan_dev_caches ;;
+  downloads-trash)   run_stamped scan_downloads_trash ;;
   dev-*|doc-*)       exec bash "$SCRIPT_DIR/dev_doctor.sh" scan "$CATEGORY" "$STALE_DAYS" "$PROJECT_DIRS_CSV" ;;
-  custom:*)          scan_custom ;;
+  custom:*)          run_stamped scan_custom ;;
   *)                 emit_error "Unknown category" "Unsupported stale category: $CATEGORY" ;;
 esac

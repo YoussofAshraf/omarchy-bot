@@ -83,7 +83,7 @@ omarchy-shell shell toggle io.github.youssofashraf.omarchy-bot
 ## Permissions & Safety
 
 - All destructive actions require explicit row selection; **Remove permanently** always requires inline confirmation, and **Preview cmd (`p`)** lets you inspect the exact bash command before running it.
-- File and folder deletion commands enforce strict canonical path validation inside `$HOME` (refusing `$HOME` itself or paths outside `$HOME`).
+- File and folder deletions never operate on raw pathnames: every scanned entry captures its `(dev, ino, entryType, parentDev, parentIno, mtimeNs, size)` identity fingerprint at scan time, and cleanup (`scripts/safe_fs.py`) traverses strictly from `$HOME` with `O_NOFOLLOW | O_DIRECTORY`, verifies the entry has not been replaced or modified since scan, and performs removal via pinned directory file descriptors (`unlinkat`, `rmdir`, and atomic `renameat` to FreeDesktop Trash).
 - User settings are stored only in `~/.config/omarchy/stale-bot.json`, and state (kept items, XP, quests, trophies, favorites) in `~/.local/state/omarchy/stale-bot/`.
 - No telemetry, no network calls, and no external downloads.
 
