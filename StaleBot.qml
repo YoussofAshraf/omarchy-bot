@@ -282,6 +282,37 @@ Item {
   property string statusMessage: ""
   property bool statusIsError: false
   property var previewCommands: []
+  property bool previewLoading: false
+  property int previewSeq: 0
+  property string previewLoadedAction: ""
+  property string previewLoadedSignature: ""
+  property var previewLoadedItems: []
+  property var queuedPreview: null
+
+  function clearPreview() {
+    root.previewSeq++
+    root.queuedPreview = null
+    root.previewLoading = false
+    root.previewCommands = []
+    root.previewLoadedAction = ""
+    root.previewLoadedSignature = ""
+    root.previewLoadedItems = []
+  }
+
+  function startPreviewRequest(req) {
+    if (!req) return
+    previewProc.reqSeq = req.seq
+    previewProc.reqAction = req.mode
+    previewProc.reqSignature = req.signature
+    previewProc.reqItems = req.items
+    previewProc.command = [
+      "bash", root.actionScript,
+      root.activeCategory, "preview-" + req.mode,
+      req.payloadJson,
+      root.activeCustomRemoveCmd, root.activeCustomPermCmd
+    ]
+    previewProc.running = true
+  }
 
   readonly property bool isTopCorner: corner === "top-left" || corner === "top-right"
   readonly property bool isLeftCorner: corner === "top-left" || corner === "bottom-left"
@@ -1000,7 +1031,7 @@ Item {
     root.resultError = ""
     root.statusMessage = ""
     root.statusIsError = false
-    root.previewCommands = []
+    root.clearPreview()
     root.botState = "scanning"
     var scanDirs = dirsStringForCategory(category)
     scanProc.command = [
@@ -1039,6 +1070,7 @@ Item {
     if (actionProc.running) return
     if (action !== "clear-kept" && (!selectedItems || selectedItems.length === 0)) return
 
+    root.clearPreview()
     root.actionBusy = true
     root.statusMessage = ""
     root.statusIsError = false
@@ -1069,15 +1101,38 @@ Item {
     actionProc.running = true
   }
 
-  function runPreview(mode, selectedItems) {
-    if (!selectedItems || selectedItems.length === 0) { root.previewCommands = []; return }
-    previewProc.command = [
-      "bash", root.actionScript,
-      root.activeCategory, "preview-" + mode,
-      JSON.stringify(selectedItems),
-      root.activeCustomRemoveCmd, root.activeCustomPermCmd
-    ]
-    previewProc.running = true
+  function runPreview(mode, selectedItems, expectedSignature) {
+    // Always wipe any stale preview immediately before starting the async preview!
+    root.previewSeq++
+    root.previewCommands = []
+    root.previewLoadedAction = ""
+    root.previewLoadedSignature = ""
+    root.previewLoadedItems = []
+    if (!selectedItems || selectedItems.length === 0) {
+      root.previewLoading = false
+      root.queuedPreview = null
+      return
+    }
+    var payloadJson = JSON.stringify(selectedItems)
+    var frozenItems = []
+    try { frozenItems = JSON.parse(payloadJson) } catch (e) { frozenItems = [] }
+    var sig = (expectedSignature && expectedSignature !== "")
+              ? expectedSignature
+              : (root.activeCategory + "|" + mode + "|" + payloadJson)
+    var req = {
+      seq: root.previewSeq,
+      mode: mode,
+      signature: sig,
+      items: frozenItems,
+      payloadJson: payloadJson
+    }
+    root.previewLoading = true
+    if (previewProc.running) {
+      root.queuedPreview = req
+    } else {
+      root.queuedPreview = null
+      root.startPreviewRequest(req)
+    }
   }
 
   function revealItem(item) {
@@ -1134,6 +1189,7 @@ Item {
     cleanHoldTimer.stop()
     celebrateTimer.stop()
     resultsView.clearSelection()
+    root.clearPreview()
     resultsView.folderPickerOpen = false
     root.refreshStats()
     if (root.opened) {
@@ -1242,11 +1298,53 @@ Item {
   }
   Process {
     id: previewProc
+    property int reqSeq: 0
+    property string reqAction: ""
+    property string reqSignature: ""
+    property var reqItems: []
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try { var d = JSON.parse(text); root.previewCommands = Array.isArray(d.commands) ? d.commands : [] }
-        catch (e) { root.previewCommands = [] }
+        // Ignore stale output from any superseded or cleared preview request!
+        if (previewProc.reqSeq !== root.previewSeq) return
+        root.previewLoading = false
+        try {
+          var d = JSON.parse(text)
+          var cmds = (d && d.ok && Array.isArray(d.commands)) ? d.commands : []
+          if (cmds.length > 0) {
+            root.previewCommands = cmds
+            root.previewLoadedAction = previewProc.reqAction
+            root.previewLoadedSignature = previewProc.reqSignature
+            root.previewLoadedItems = previewProc.reqItems
+          } else {
+            root.previewCommands = []
+            root.previewLoadedAction = ""
+            root.previewLoadedSignature = ""
+            root.previewLoadedItems = []
+          }
+        } catch (e) {
+          root.previewCommands = []
+          root.previewLoadedAction = ""
+          root.previewLoadedSignature = ""
+          root.previewLoadedItems = []
+        }
+      }
+    }
+    onExited: function(code) {
+      if (root.queuedPreview !== null) {
+        var nextReq = root.queuedPreview
+        root.queuedPreview = null
+        if (nextReq.seq === root.previewSeq) {
+          root.startPreviewRequest(nextReq)
+          return
+        }
+      }
+      if (previewProc.reqSeq === root.previewSeq && code !== 0) {
+        root.previewLoading = false
+        root.previewCommands = []
+        root.previewLoadedAction = ""
+        root.previewLoadedSignature = ""
+        root.previewLoadedItems = []
       }
     }
   }
@@ -2756,6 +2854,10 @@ Item {
       statusIsError: root.statusIsError
       accentOverride: root.accentOverride
       previewCommands: root.previewCommands
+      previewLoading: root.previewLoading
+      previewLoadedAction: root.previewLoadedAction
+      previewLoadedSignature: root.previewLoadedSignature
+      previewLoadedItems: root.previewLoadedItems
 
       supportsFolders: root.activeCategorySupportsFolders
       activeFolders: root.activeCategoryFolders
@@ -2766,7 +2868,8 @@ Item {
       browseFolders: root.browseFolders
 
       onActionRequested: function(action, selectedItems) { root.runAction(action, selectedItems) }
-      onPreviewRequested: function(mode, selectedItems) { root.runPreview(mode, selectedItems) }
+      onPreviewRequested: function(mode, selectedItems, signature) { root.runPreview(mode, selectedItems, signature) }
+      onClearPreviewRequested: { root.clearPreview() }
       onRevealRequested: function(item) { root.revealItem(item) }
       onRescanRequested: {
         root.startScan(root.activeCategory, root.activeCategoryLabel, root.activeCustomScanCmd, root.activeCustomRemoveCmd, root.activeCustomPermCmd)
