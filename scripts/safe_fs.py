@@ -3,8 +3,7 @@
 Race-safe, descriptor-pinned (O_NOFOLLOW + dir_fd), identity-verified filesystem
 helper for Omarchy Bot.
 
-Eliminates TOCTOU symlink-swap and entry-replacement hazards between scan time
-and cleanup time:
+Eliminates TOCTOU symlink-swap, entry-replacement, and Trash-clobber hazards:
   1. At scan time (`stamp-scan` / `capture_identity`), walks from HOME using
      O_RDONLY | O_DIRECTORY | O_NOFOLLOW on every path component and records
      the entry's (relPath, dev, ino, entryType, mtimeNs, size, parentDev, parentIno)
@@ -13,20 +12,25 @@ and cleanup time:
      re-walks strictly from HOME with O_NOFOLLOW on every intermediate component,
      verifies the pinned parent directory's (dev, ino), verifies the leaf entry's
      (dev, ino, entryType) — plus (mtimeNs, size) for regular files — and performs
-     deletion ONLY through open directory file descriptors (`unlinkat`, `rmdir`,
-     `renameat` into FreeDesktop Trash). Never deletes by raw pathname.
+     deletion ONLY through open directory file descriptors:
+       - Permanent removal: `unlinkat` / `rmdir` via open dir FDs (mount-bounded).
+       - Move to Trash: `renameat2(..., RENAME_NOREPLACE)` via open dir FDs,
+         picking a fresh slot on `EEXIST` so orphaned Trash payloads are never
+         overwritten, and failing closed when cross-filesystem (`st_dev` mismatch
+         or `EXDEV`) or when `RENAME_NOREPLACE` is unavailable.
 """
 
+import ctypes
 import datetime
 import errno
 import json
 import os
 import stat
-import subprocess
 import sys
 import urllib.parse
 
 HOME_REAL = os.path.realpath(os.path.expanduser("~"))
+RENAME_NOREPLACE = 1
 
 # Filesystem categories in scan.sh whose items carry filesystem paths under $HOME
 FS_CATEGORIES = {
@@ -39,6 +43,43 @@ FS_CATEGORIES = {
 }
 
 NON_FS_KINDS = {"pacman-cache", "ollama-model"}
+
+_LIBC = None
+
+
+def _get_libc():
+    global _LIBC
+    if _LIBC is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if not hasattr(libc, "renameat2"):
+            raise OSError(errno.ENOSYS, "renameat2 is unavailable on this platform")
+        fn = libc.renameat2
+        fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        fn.restype = ctypes.c_int
+        _LIBC = libc
+    return _LIBC
+
+
+def _renameat2_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str):
+    """
+    Execute Linux renameat2(src_dir_fd, src_name, dst_dir_fd, dst_name, RENAME_NOREPLACE).
+    Atomically fails with EEXIST if dst_name already exists (file, symlink, or dir)
+    and never replaces an existing destination entry.
+    """
+    libc = _get_libc()
+    src_b = os.fsencode(src_name)
+    dst_b = os.fsencode(dst_name)
+    ctypes.set_errno(0)
+    rc = libc.renameat2(src_dir_fd, src_b, dst_dir_fd, dst_b, RENAME_NOREPLACE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 
 
 def _entry_type(mode: int) -> str:
@@ -59,12 +100,10 @@ def _rel_parts_under_home(raw_path: str):
     if not raw_path or "\x00" in raw_path:
         raise ValueError("Empty or invalid path")
 
-    # Expand leading ~ if present
     expanded = os.path.expanduser(raw_path)
     if not os.path.isabs(expanded):
         raise ValueError("Path must be absolute")
 
-    # Normalize lexical slashes / '.' without resolving symlinks
     norm = os.path.normpath(expanded)
     home_variants = [HOME_REAL]
     raw_home = os.path.normpath(os.path.expanduser("~"))
@@ -212,7 +251,6 @@ def _unlink_verified(parent_fd: int, leaf: str, st: os.stat_result):
             _rmtree_fd(target_fd, fst.st_dev)
         finally:
             os.close(target_fd)
-        # Re-check leaf identity before rmdir
         st2 = os.lstat(leaf, dir_fd=parent_fd)
         if st2.st_dev != st.st_dev or st2.st_ino != st.st_ino:
             raise ValueError("Refused: directory changed before final rmdir")
@@ -242,32 +280,30 @@ def _ensure_home_subdir_nofollow(rel_parts):
 def _trash_verified(parent_fd: int, leaf: str, st: os.stat_result, rel_parts):
     """
     Move a verified entry to the FreeDesktop Trash (~/.local/share/Trash) using
-    atomic renameat(parent_fd, leaf, trash_files_fd, unique_name) when on the
-    same filesystem. Falls back to `gio trash` only on EXDEV after re-verifying.
+    atomic, non-replacing renameat2(parent_fd, leaf, trash_files_fd, cand, RENAME_NOREPLACE).
+
+    - Fails closed if source and Trash are on different filesystems (no raw-pathname
+      `gio trash` fallback that could lose descriptor verification).
+    - Never overwrites an existing Trash payload even if its `.trashinfo` is missing:
+      on EEXIST from RENAME_NOREPLACE, cleans up the provisional `.trashinfo` and
+      retries with a fresh candidate name.
     """
     trash_files_fd = _ensure_home_subdir_nofollow([".local", "share", "Trash", "files"])
     trash_info_fd = _ensure_home_subdir_nofollow([".local", "share", "Trash", "info"])
     try:
         tf_stat = os.fstat(trash_files_fd)
-        orig_full = os.path.join(HOME_REAL, *rel_parts)
-
         if tf_stat.st_dev != st.st_dev:
-            # Cross-filesystem (e.g., separate mount under $HOME): re-verify then delegate to gio trash
-            st2 = os.lstat(leaf, dir_fd=parent_fd)
-            if st2.st_dev != st.st_dev or st2.st_ino != st.st_ino:
-                raise ValueError("Refused: entry changed before move to Trash")
-            res = subprocess.run(["gio", "trash", "--", orig_full], capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError((res.stderr or res.stdout or "gio trash failed").strip())
-            return
+            raise ValueError(
+                "Refused: target is on a different filesystem than ~/.local/share/Trash — "
+                "verified Trash move is unavailable (use Remove permanently after confirming)"
+            )
 
-        # Reserve unique .trashinfo atomically with O_CREAT | O_EXCL | O_NOFOLLOW
-        base = leaf
-        stem, ext = os.path.splitext(base)
-        info_fd = None
-        chosen = None
+        orig_full = os.path.join(HOME_REAL, *rel_parts)
+        enc_path = urllib.parse.quote(orig_full, safe="/")
+        stem, ext = os.path.splitext(leaf)
+
         for idx in range(0, 10000):
-            cand = base if idx == 0 else f"{stem}.{idx}{ext}"
+            cand = leaf if idx == 0 else f"{stem}.{idx}{ext}"
             info_name = f"{cand}.trashinfo"
             try:
                 info_fd = os.open(
@@ -276,34 +312,48 @@ def _trash_verified(parent_fd: int, leaf: str, st: os.stat_result, rel_parts):
                     0o600,
                     dir_fd=trash_info_fd,
                 )
-                chosen = cand
-                break
             except FileExistsError:
                 continue
-        if info_fd is None or chosen is None:
-            raise RuntimeError("Could not allocate Trash slot")
 
-        try:
-            del_date = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-            enc_path = urllib.parse.quote(orig_full, safe="/")
-            content = f"[Trash Info]\nPath={enc_path}\nDeletionDate={del_date}\n".encode("utf-8")
-            os.write(info_fd, content)
-            os.close(info_fd)
-            info_fd = None
-
-            # Atomic kernel renameat between pinned directory FDs!
-            os.rename(leaf, chosen, src_dir_fd=parent_fd, dst_dir_fd=trash_files_fd)
-        except Exception:
-            if info_fd is not None:
+            try:
+                del_date = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+                content = f"[Trash Info]\nPath={enc_path}\nDeletionDate={del_date}\n".encode("utf-8")
+                os.write(info_fd, content)
+            except Exception:
+                os.close(info_fd)
                 try:
-                    os.close(info_fd)
+                    os.unlink(info_name, dir_fd=trash_info_fd)
                 except Exception:
                     pass
+                raise
+            os.close(info_fd)
+
             try:
-                os.unlink(f"{chosen}.trashinfo", dir_fd=trash_info_fd)
-            except Exception:
-                pass
-            raise
+                # Kernel-atomic no-replace move between pinned directory FDs!
+                _renameat2_noreplace(parent_fd, leaf, trash_files_fd, cand)
+                return cand
+            except OSError as e:
+                # Remove provisional .trashinfo before retrying or failing closed
+                try:
+                    os.unlink(info_name, dir_fd=trash_info_fd)
+                except Exception:
+                    pass
+                if e.errno == errno.EEXIST:
+                    # Orphaned payload already occupies Trash/files/<cand>; pick a fresh name!
+                    continue
+                if e.errno == errno.EXDEV:
+                    raise ValueError(
+                        "Refused: cross-filesystem Trash move is unavailable while preserving "
+                        "descriptor verification (use Remove permanently after confirming)"
+                    )
+                if e.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                    raise ValueError(
+                        "Refused: filesystem does not support atomic no-replace Trash move "
+                        "(RENAME_NOREPLACE unavailable)"
+                    )
+                raise
+
+        raise RuntimeError("Could not allocate an unused Trash slot after 10000 attempts")
     finally:
         os.close(trash_files_fd)
         os.close(trash_info_fd)
@@ -314,10 +364,9 @@ def _remove_trashinfo_for_leaf(leaf: str):
     if not leaf or "/" in leaf or leaf in (".", ".."):
         return
     try:
-        info_fd = _open_parent_nofollow([".local", "share", "Trash", "info", f"{leaf}.trashinfo"])
+        pfd, fname, _ = _open_parent_nofollow([".local", "share", "Trash", "info", f"{leaf}.trashinfo"])
     except Exception:
         return
-    pfd, fname, _ = info_fd
     try:
         st = os.lstat(fname, dir_fd=pfd)
         if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
@@ -351,7 +400,6 @@ def safe_delete_item(item: dict, mode: str, kind: str = ""):
     try:
         parent_fd, leaf, pstat = _open_parent_nofollow(parts)
     except FileNotFoundError:
-        # Already gone
         return True, "Already removed"
     except OSError as e:
         if e.errno == errno.ELOOP:

@@ -70,7 +70,6 @@ omarchy-shell shell toggle io.github.youssofashraf.omarchy-bot
 - `omarchy-shell` / Quickshell (`qs`), `bash`, `python3`, `find`, `du`, `ps`, `ss`
 
 **Optional (gracefully skipped when absent):**
-- `gio` (for safe move-to-Trash removal; otherwise uses permanent removal with confirmation)
 - `docker` (for Docker images, containers, volumes, and live container management)
 - `git` (for Dirty & Unpushed Git Repos and Merged Branches & Worktrees)
 - `pacman` / `paccache` / `flatpak` (for unused app & package cache management)
@@ -83,7 +82,7 @@ omarchy-shell shell toggle io.github.youssofashraf.omarchy-bot
 ## Permissions & Safety
 
 - All destructive actions require explicit row selection; **Remove permanently** always requires inline confirmation, and **Preview cmd (`p`)** lets you inspect the exact bash command before running it.
-- File and folder deletions never operate on raw pathnames: every scanned entry captures its `(dev, ino, entryType, parentDev, parentIno, mtimeNs, size)` identity fingerprint at scan time, and cleanup (`scripts/safe_fs.py`) traverses strictly from `$HOME` with `O_NOFOLLOW | O_DIRECTORY`, verifies the entry has not been replaced or modified since scan, and performs removal via pinned directory file descriptors (`unlinkat`, `rmdir`, and atomic `renameat` to FreeDesktop Trash).
+- File and folder deletions never operate on raw pathnames: every scanned entry captures its `(dev, ino, entryType, parentDev, parentIno, mtimeNs, size)` identity fingerprint at scan time, and cleanup (`scripts/safe_fs.py`) traverses strictly from `$HOME` with `O_NOFOLLOW | O_DIRECTORY`, verifies the entry has not been replaced or modified since scan, and performs removal via pinned directory file descriptors (`unlinkat`, `rmdir`, and atomic non-replacing `renameat2(..., RENAME_NOREPLACE)` to FreeDesktop Trash that preserves existing orphaned Trash payloads and fails closed across filesystems).
 - User settings are stored only in `~/.config/omarchy/stale-bot.json`, and state (kept items, XP, quests, trophies, favorites) in `~/.local/state/omarchy/stale-bot/`.
 - No telemetry, no network calls, and no external downloads.
 
