@@ -127,6 +127,7 @@ def scan_dev_ports():
                     break
         except Exception:
             pass
+        proc_id = safe_fs.capture_proc_identity(pid)
         items.append({
             "id": key,
             "name": f":{port}  {pname} (PID {pid})",
@@ -137,7 +138,8 @@ def scan_dev_ports():
             "sizeBytes": rss_bytes,
             "ageDays": 0,
             "lastUsed": f"port {port}",
-            "kind": "port"
+            "kind": "port",
+            "procIdentity": proc_id
         })
     items.sort(key=lambda x: (int(x.get("port") or 0), -x["sizeBytes"]))
     return "Listening Ports", "Active local TCP/UDP ports · Stop (SIGTERM), Force Kill (SIGKILL), or Open in Browser", items
@@ -164,6 +166,7 @@ def scan_dev_hogs():
         cpu_f = float(pcpu) if re.match(r"^[0-9.]+$", pcpu) else 0.0
         if rss_b < 80 * 1048576 and cpu_f < 10.0:
             continue
+        proc_id = safe_fs.capture_proc_identity(pid)
         items.append({
             "id": f"pid:{pid}",
             "name": f"{comm} (PID {pid})",
@@ -173,7 +176,8 @@ def scan_dev_hogs():
             "sizeBytes": rss_b,
             "ageDays": int(round(cpu_f)),
             "lastUsed": f"{cpu_f:.1f}% CPU",
-            "kind": "process"
+            "kind": "process",
+            "procIdentity": proc_id
         })
         if len(items) >= 45:
             break
@@ -436,15 +440,18 @@ def scan_doc_duplicates():
 
 def scan_doc_health():
     items = []
-    # 1) Orphaned Arch packages
+    # 1) Orphaned Arch packages — bind exact full sorted package list at scan time
     try:
-        orphans = subprocess.check_output(["pacman", "-Qdtq"], text=True, stderr=subprocess.DEVNULL).splitlines()
+        raw_orphans = subprocess.check_output(["pacman", "-Qdtq"], text=True, stderr=subprocess.DEVNULL).splitlines()
+        orphans = safe_fs.validate_pkg_list(raw_orphans) if raw_orphans else []
         if orphans:
+            preview_names = ", ".join(orphans[:8]) + (f" (+{len(orphans) - 8} more)" if len(orphans) > 8 else "")
             items.append({
                 "id": "health:orphans",
                 "name": f"Orphaned pacman packages ({len(orphans)})",
-                "path": " ".join(orphans[:30]),
-                "detail": "Unused dependency packages: " + ", ".join(orphans[:6]) + ("..." if len(orphans) > 6 else ""),
+                "path": " ".join(orphans),
+                "orphanPkgs": orphans,
+                "detail": "Exact removal plan: " + preview_names,
                 "size": f"{len(orphans)} pkgs",
                 "sizeBytes": len(orphans) * 5 * 1048576,
                 "ageDays": 0,
@@ -555,15 +562,15 @@ def preview_cmd_for(cat, act, it):
         if len(parts) == 2:
             repo, target = shlex.quote(parts[0]), shlex.quote(parts[1])
             if kind == "git-worktree":
-                return f"git -C {repo} worktree remove {'--force ' if act == 'remove-permanent' else ''}{target}"
-            return f"git -C {repo} branch {'-D' if act == 'remove-permanent' else '-d'} {target}"
+                return f"git -C {repo} worktree remove {'--force ' if act == 'remove-permanent' else ''}-- {target}"
+            return f"git -C {repo} branch {'-D' if act == 'remove-permanent' else '-d'} -- {target}"
     if cat == "doc-services":
         prefix = "systemctl --user" if kind == "systemd-user" else "pkexec systemctl"
         return f"{prefix} stop {qp}" if act == "remove-permanent" else f"{prefix} restart {qp}"
     if cat == "doc-duplicates":
-        return f"rm -rf -- {qp}" if act == "remove-permanent" else f"gio trash -- {qp}"
+        return f"safe-delete (verified) -- {qp}" if act == "remove-permanent" else f"safe-trash (verified) -- {qp}"
     if cat == "doc-health":
-        if kind == "health-orphans": return "pkexec pacman -Rns --noconfirm $(pacman -Qdtq)"
+        if kind == "health-orphans": return safe_fs.format_orphan_removal_preview(it)
         if kind == "health-journal": return "pkexec journalctl --vacuum-size=100M"
         if kind == "health-updates": return "xdg-terminal-exec -e bash -lc 'sudo pacman -Syu; read -p \"Press Enter...\"'"
         if kind == "health-failed": return "pkexec systemctl reset-failed && systemctl --user reset-failed"
@@ -585,9 +592,8 @@ for it in items:
     sz = int(it.get("sizeBytes") or 0)
     try:
         if category in ("dev-ports", "dev-hogs"):
-            if not p.isdigit(): raise ValueError("Invalid PID")
             sig = signal.SIGKILL if action == "remove-permanent" else signal.SIGTERM
-            os.kill(int(p), sig)
+            safe_fs.signal_verified_process(it, sig)
             succeeded.append(iid); freed_bytes += sz
 
         elif category == "dev-docker-live":
@@ -612,9 +618,9 @@ for it in items:
             if len(parts) != 2 or not is_safe_home(parts[0]): raise ValueError("Invalid repo target")
             repo, target = parts[0], parts[1]
             if kind == "git-worktree":
-                cmd = ["git", "-C", repo, "worktree", "remove"] + (["--force"] if action == "remove-permanent" else []) + [target]
+                cmd = ["git", "-C", repo, "worktree", "remove"] + (["--force"] if action == "remove-permanent" else []) + ["--", target]
             else:
-                cmd = ["git", "-C", repo, "branch", "-D" if action == "remove-permanent" else "-d", target]
+                cmd = ["git", "-C", repo, "branch", "-D" if action == "remove-permanent" else "-d", "--", target]
             subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
             succeeded.append(iid)
 
@@ -633,9 +639,7 @@ for it in items:
 
         elif category == "doc-health":
             if kind == "health-orphans":
-                orphans = subprocess.check_output(["pacman", "-Qdtq"], text=True, stderr=subprocess.DEVNULL).splitlines()
-                if orphans:
-                    subprocess.check_output(["pkexec", "pacman", "-Rns", "--noconfirm", "--"] + orphans, stderr=subprocess.STDOUT, text=True)
+                safe_fs.remove_verified_orphans(it)
                 succeeded.append(iid); freed_bytes += sz
             elif kind == "health-journal":
                 subprocess.check_output(["pkexec", "journalctl", "--vacuum-size=100M"], stderr=subprocess.STDOUT, text=True)

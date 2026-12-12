@@ -301,6 +301,100 @@ class SafeFsRegressionTests(unittest.TestCase):
         self.assertFalse(os.path.exists(trashed))
         self.assertFalse(os.path.exists(tinfo))
 
+    # --- 5. Bound privileged orphan package removal ---
+    def test_orphan_removal_preview_is_concrete_and_never_dynamic(self):
+        item = {"id": "health:orphans", "kind": "health-orphans", "orphanPkgs": ["zlib-old", "foo-bar"]}
+        cmd = safe_fs.format_orphan_removal_preview(item)
+        self.assertEqual(cmd, "pkexec pacman -Rns --noconfirm -- foo-bar zlib-old")
+        self.assertNotIn("$(", cmd)
+
+        # End-to-end check through dev_doctor.sh preview-remove
+        dd_sh = os.path.join(SCRIPTS_DIR, "dev_doctor.sh")
+        out = subprocess.check_output(
+            ["bash", dd_sh, "action", "doc-health", "preview-remove", json.dumps([item])],
+            text=True,
+        )
+        parsed = json.loads(out)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["commands"], ["pkexec pacman -Rns --noconfirm -- foo-bar zlib-old"])
+
+    def test_orphan_removal_succeeds_only_when_exact_reviewed_list_matches(self):
+        item = {"orphanPkgs": ["pkg-b", "pkg-a"]}
+        executed = []
+        removed = safe_fs.remove_verified_orphans(
+            item,
+            query_fn=lambda: ["pkg-a", "pkg-b"],
+            exec_fn=lambda argv: executed.append(argv),
+        )
+        self.assertEqual(removed, ["pkg-a", "pkg-b"])
+        self.assertEqual(executed, [["pkexec", "pacman", "-Rns", "--noconfirm", "--", "pkg-a", "pkg-b"]])
+
+    def test_orphan_removal_fails_closed_when_list_changes_after_review(self):
+        item = {"orphanPkgs": ["pkg-a", "pkg-b"]}
+        executed = []
+        # New orphan appeared after user reviewed the plan
+        with self.assertRaises(ValueError) as ctx:
+            safe_fs.remove_verified_orphans(
+                item,
+                query_fn=lambda: ["pkg-a", "pkg-b", "pkg-unexpected"],
+                exec_fn=lambda argv: executed.append(argv),
+            )
+        self.assertIn("changed since scan", str(ctx.exception).lower())
+        self.assertEqual(executed, [], "Must never invoke pkexec when orphan plan changed")
+
+        # An orphan disappeared after review
+        with self.assertRaises(ValueError):
+            safe_fs.remove_verified_orphans(
+                item,
+                query_fn=lambda: ["pkg-a"],
+                exec_fn=lambda argv: executed.append(argv),
+            )
+        self.assertEqual(executed, [])
+
+        # Missing or invalid package name
+        with self.assertRaises(ValueError):
+            safe_fs.remove_verified_orphans({"orphanPkgs": []}, query_fn=lambda: [], exec_fn=lambda argv: executed.append(argv))
+        with self.assertRaises(ValueError):
+            safe_fs.remove_verified_orphans({"orphanPkgs": ["bad;rm"]}, query_fn=lambda: ["bad;rm"], exec_fn=lambda argv: executed.append(argv))
+        self.assertEqual(executed, [])
+
+    # --- 6. Verified process signaling (PID reuse protection) ---
+    def test_verified_process_signaling_and_pid_reuse_refusal(self):
+        import signal as sigmod
+        proc = subprocess.Popen(["sleep", "30"])
+        try:
+            ident = safe_fs.capture_proc_identity(proc.pid)
+            self.assertIsNotNone(ident)
+
+            # Wrong starttime (simulating recycled PID) MUST be refused
+            stale_item = {
+                "path": str(proc.pid),
+                "procIdentity": {
+                    "pid": str(proc.pid),
+                    "starttime": str(int(ident["starttime"]) + 12345),
+                    "uid": ident["uid"],
+                },
+            }
+            with self.assertRaises(ValueError) as ctx:
+                safe_fs.signal_verified_process(stale_item, sigmod.SIGTERM)
+            self.assertIn("reused", str(ctx.exception).lower())
+            self.assertIsNone(proc.poll(), "Process must NOT be signaled on starttime mismatch")
+
+            # Missing procIdentity MUST be refused
+            with self.assertRaises(ValueError):
+                safe_fs.signal_verified_process({"path": str(proc.pid)}, sigmod.SIGTERM)
+            self.assertIsNone(proc.poll())
+
+            # Matching procIdentity succeeds cleanly via pidfd_send_signal
+            good_item = {"path": str(proc.pid), "procIdentity": ident}
+            safe_fs.signal_verified_process(good_item, sigmod.SIGTERM)
+            proc.wait(timeout=3)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

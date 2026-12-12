@@ -15,13 +15,14 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/stale-bot"
 KEPT_FILE="$STATE_DIR/kept.tsv"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 
 HOME_REAL=$(realpath -m "$HOME")
 
 if [ "$ACTION" = "clear-kept" ]; then
   if [ -f "$KEPT_FILE" ]; then
-    tmp=$(mktemp)
-    awk -F'\t' -v cat="$CATEGORY" '$1 != cat' "$KEPT_FILE" > "$tmp" && mv "$tmp" "$KEPT_FILE"
+    tmp=$(mktemp "$STATE_DIR/kept.tsv.XXXXXX")
+    awk -F'\t' -v cat="$CATEGORY" '$1 != cat' "$KEPT_FILE" > "$tmp" && mv -f "$tmp" "$KEPT_FILE"
   fi
   jq -cn --arg msg "Restored kept items for $CATEGORY" \
     '{ok:true, succeeded:[], failed:[], commands:[], freedBytes:0, summary:$msg}'
@@ -61,7 +62,7 @@ if [ "$ACTION" = "reveal" ]; then
     else
       open_dir=$(dirname "$target")
     fi
-    nohup xdg-open "$open_dir" >/dev/null 2>&1 &
+    nohup xdg-open -- "$open_dir" >/dev/null 2>&1 &
     jq -cn --arg msg "Opened $open_dir" '{ok:true, succeeded:[], failed:[], commands:[], freedBytes:0, summary:$msg}'
   else
     jq -cn --arg msg "No filesystem path to reveal for this item." '{ok:false, succeeded:[], failed:[], commands:[], freedBytes:0, summary:$msg}'
@@ -76,13 +77,13 @@ build_preview_command() {
   qpath=$(printf '%q' "$path")
   case "$cat" in
     large-files|projects|build-artifacts)
-      if [ "$act" = "remove" ]; then echo "gio trash -- $qpath"
-      else echo "rm -rf -- $qpath"; fi ;;
+      if [ "$act" = "remove" ]; then echo "safe-trash (verified) -- $qpath"
+      else echo "safe-delete (verified) -- $qpath"; fi ;;
     downloads-trash)
       if [ "$kind" = "trash-item" ] || [ "$act" = "remove-permanent" ]; then
-        echo "rm -rf -- $qpath"
+        echo "safe-delete (verified) -- $qpath"
       else
-        echo "gio trash -- $qpath"
+        echo "safe-trash (verified) -- $qpath"
       fi ;;
     docker-containers)
       if [ "$act" = "remove" ]; then echo "docker rm -- $qpath"
@@ -108,8 +109,8 @@ build_preview_command() {
       elif [ "$kind" = "ollama-model" ]; then
         echo "ollama rm $qpath"
       else
-        if [ "$act" = "remove" ]; then echo "gio trash -- $qpath"
-        else echo "rm -rf -- $qpath"; fi
+        if [ "$act" = "remove" ]; then echo "safe-trash (verified) -- $qpath"
+        else echo "safe-delete (verified) -- $qpath"; fi
       fi ;;
     apps)
       if [ "$kind" = "flatpak" ]; then
@@ -125,9 +126,9 @@ build_preview_command() {
       elif [ "$act" = "remove-permanent" ] && [ -n "$CUSTOM_PERM_CMD" ]; then
         echo "${CUSTOM_PERM_CMD//\{\}/$qpath}"
       elif [ "$act" = "remove" ]; then
-        echo "gio trash -- $qpath"
+        echo "safe-trash (verified) -- $qpath"
       else
-        echo "rm -rf -- $qpath"
+        echo "safe-delete (verified) -- $qpath"
       fi ;;
     *) echo "# unsupported: $cat" ;;
   esac
@@ -360,14 +361,8 @@ if [ "${#pacman_pkgs[@]}" -gt 0 ]; then
   [ "$ACTION" = "remove-permanent" ] && flags=(-Rns --noconfirm)
   if err=$(pkexec pacman "${flags[@]}" -- "${pacman_pkgs[@]}" 2>&1); then
     for i in "${!pacman_pkgs[@]}"; do
-      pkg="${pacman_pkgs[$i]}"
       pid="${pacman_ids[$i]}"
       psz="${pacman_sizes[$i]}"
-      if [ "$ACTION" = "remove-permanent" ]; then
-        for sub in ".config" ".cache"; do
-          python3 "$SCRIPT_DIR/safe_fs.py" remove-app-dir "$sub" "$pkg" >/dev/null 2>&1 || true
-        done
-      fi
       add_ok "$pid" "$psz"
     done
   else

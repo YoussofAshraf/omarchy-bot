@@ -25,12 +25,17 @@ import datetime
 import errno
 import json
 import os
+import re
+import shlex
+import signal
 import stat
+import subprocess
 import sys
 import urllib.parse
 
 HOME_REAL = os.path.realpath(os.path.expanduser("~"))
 RENAME_NOREPLACE = 1
+PKG_NAME_RE = re.compile(r"^[A-Za-z0-9@._+-]{1,128}$")
 
 # Filesystem categories in scan.sh whose items carry filesystem paths under $HOME
 FS_CATEGORIES = {
@@ -457,6 +462,143 @@ def safe_remove_app_subdir(top_dir: str, pkg_name: str):
         return False, str(e)
     finally:
         os.close(parent_fd)
+
+
+def validate_pkg_list(pkgs):
+    """Validate and return a canonical sorted deduplicated list of pacman package names."""
+    if not isinstance(pkgs, list) or not pkgs:
+        raise ValueError("Refused: missing reviewed package list — rescan first")
+    clean = []
+    seen = set()
+    for raw in pkgs:
+        name = str(raw or "").strip()
+        if not PKG_NAME_RE.match(name):
+            raise ValueError(f"Refused: invalid package name in removal plan: {name!r}")
+        if name not in seen:
+            seen.add(name)
+            clean.append(name)
+    clean.sort()
+    return clean
+
+
+def format_orphan_removal_preview(item: dict) -> str:
+    """Return the concrete privileged command listing every reviewed orphan package."""
+    pkgs = item.get("orphanPkgs")
+    if isinstance(pkgs, list) and pkgs:
+        try:
+            clean = validate_pkg_list(pkgs)
+            return "pkexec pacman -Rns --noconfirm -- " + " ".join(shlex.quote(p) for p in clean)
+        except ValueError:
+            pass
+    return "# Rescan required to generate concrete orphan package removal plan"
+
+
+def remove_verified_orphans(item: dict, query_fn=None, exec_fn=None):
+    """
+    Bind privileged orphan cleanup strictly to the exact package list reviewed by the user:
+      1. Validate the concrete `orphanPkgs` captured at scan time.
+      2. Re-query current orphans via `pacman -Qdtq`.
+      3. Fail closed if the current orphan set differs in any way from the reviewed set.
+      4. Invoke `pkexec pacman -Rns --noconfirm -- <exact reviewed pkgs>`.
+    """
+    reviewed = validate_pkg_list(item.get("orphanPkgs"))
+    if query_fn is None:
+        def query_fn():
+            out = subprocess.check_output(["pacman", "-Qdtq"], text=True, stderr=subprocess.DEVNULL)
+            return [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if exec_fn is None:
+        def exec_fn(argv):
+            return subprocess.check_output(argv, stderr=subprocess.STDOUT, text=True)
+
+    current_raw = query_fn()
+    current = sorted({p.strip() for p in current_raw if p and p.strip()})
+    if current != reviewed:
+        added = sorted(set(current) - set(reviewed))
+        removed = sorted(set(reviewed) - set(current))
+        parts = []
+        if added:
+            parts.append(f"+{len(added)} new")
+        if removed:
+            parts.append(f"-{len(removed)} resolved")
+        diff_note = f" ({', '.join(parts)})" if parts else ""
+        raise ValueError(
+            f"Refused: orphan package list changed since scan{diff_note} — "
+            "rescan and review the updated removal plan before confirming"
+        )
+
+    cmd = ["pkexec", "pacman", "-Rns", "--noconfirm", "--"] + reviewed
+    exec_fn(cmd)
+    return reviewed
+
+
+def capture_proc_identity(pid):
+    """
+    Capture process identity (pid, starttime ticks from /proc/<pid>/stat, real uid)
+    to prevent signaling an unrelated process if a PID is recycled after scan.
+    """
+    pid_s = str(pid or "").strip()
+    if not pid_s.isdigit():
+        return None
+    try:
+        with open(f"/proc/{pid_s}/stat", "r", encoding="utf-8", errors="ignore") as f:
+            raw_stat = f.read()
+        rparen = raw_stat.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw_stat[rparen + 2:].split()
+        # Field 22 in /proc/[pid]/stat is starttime -> index 19 after ') ' (field 3 is index 0)
+        if len(fields) <= 19:
+            return None
+        starttime = fields[19]
+        uid = ""
+        with open(f"/proc/{pid_s}/status", "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if ln.startswith("Uid:"):
+                    uid = ln.split()[1]
+                    break
+        if not uid or not starttime.isdigit():
+            return None
+        return {"pid": pid_s, "starttime": starttime, "uid": uid}
+    except Exception:
+        return None
+
+
+def signal_verified_process(item: dict, sig: int):
+    """
+    Verify process identity (pid, starttime, uid == current user) and send signal
+    via Linux pidfd_open + pidfd_send_signal so a recycled PID is never signaled.
+    """
+    pid_s = str(item.get("path") or "").strip()
+    if not pid_s.isdigit():
+        raise ValueError("Invalid PID")
+    ident = item.get("procIdentity")
+    if not isinstance(ident, dict):
+        raise ValueError("Refused: missing process identity fingerprint — rescan first")
+    if str(ident.get("pid") or "") != pid_s:
+        raise ValueError("Refused: PID mismatch against scanned process identity")
+    my_uid = str(os.getuid())
+    if str(ident.get("uid") or "") != my_uid:
+        raise ValueError("Refused: cannot signal process owned by another user")
+
+    pid_int = int(pid_s)
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            pidfd = os.pidfd_open(pid_int, 0)
+        except ProcessLookupError:
+            raise ValueError("Process already exited")
+        try:
+            live = capture_proc_identity(pid_int)
+            if not live or live["starttime"] != str(ident.get("starttime")) or live["uid"] != my_uid:
+                raise ValueError("Refused: process exited or PID was reused since scan — rescan first")
+            signal.pidfd_send_signal(pidfd, sig)
+            return
+        finally:
+            os.close(pidfd)
+
+    live = capture_proc_identity(pid_int)
+    if not live or live["starttime"] != str(ident.get("starttime")) or live["uid"] != my_uid:
+        raise ValueError("Refused: process exited or PID was reused since scan — rescan first")
+    os.kill(pid_int, sig)
 
 
 def stamp_scan_payload(raw_json: str) -> str:

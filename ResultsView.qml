@@ -50,7 +50,8 @@ Item {
   property string filterText: ""
   property string sortBy: "size"
   property bool sortDesc: true
-  property bool confirmPermanent: false
+  property string pendingConfirmAction: "" // "" | "remove" | "remove-permanent"
+  readonly property bool confirmPermanent: pendingConfirmAction !== ""
 
   signal actionRequested(string action, var selectedItems)
   signal previewRequested(string mode, var selectedItems)
@@ -89,6 +90,16 @@ Item {
     if (category === "doc-services") return "Stop Service"
     if (category === "doc-health") return "Force Fix"
     return t("win.removePermanent")
+  }
+  readonly property bool primaryNeedsConfirm: {
+    if (category === "doc-health" || category === "apps") return true
+    if (category === "dev-caches") {
+      var sel = selectedItemsList()
+      for (var i = 0; i < sel.length; i++) {
+        if (sel[i].kind === "pacman-cache") return true
+      }
+    }
+    return false
   }
   readonly property bool secondaryNeedsConfirm: category !== "dev-docker-live" && category !== "dev-git-dirty" && category !== "doc-services"
 
@@ -183,7 +194,7 @@ Item {
 
   function clearSelection() {
     selectedMap = ({})
-    confirmPermanent = false; previewOpen = false; previewCommands = []
+    pendingConfirmAction = ""; previewOpen = false; previewCommands = []
     recomputeSelectionStats()
   }
 
@@ -193,7 +204,7 @@ Item {
     if (next[id]) delete next[id]
     else next[id] = true
     selectedMap = next
-    confirmPermanent = false
+    pendingConfirmAction = ""
     recomputeSelectionStats()
     view.rowToggled(selectedCount)
   }
@@ -204,7 +215,7 @@ Item {
     var list = filteredItems || []
     for (var i = 0; i < list.length; i++) next[list[i].id] = true
     selectedMap = next
-    confirmPermanent = false
+    pendingConfirmAction = ""
     recomputeSelectionStats()
     view.rowToggled(selectedCount)
   }
@@ -231,7 +242,7 @@ Item {
   focus: true
   Keys.onPressed: function(event) {
     if (event.key === Qt.Key_Escape) {
-      if (confirmPermanent) confirmPermanent = false
+      if (confirmPermanent) { pendingConfirmAction = ""; previewOpen = false }
       else if (folderPickerOpen) folderPickerOpen = false
       else if (previewOpen) previewOpen = false
       else if (filterInput.text !== "") filterInput.text = ""
@@ -938,14 +949,26 @@ Item {
             }
           }
 
-          // Action 1 (Remove / Stop / Open Terminal / Restart)
+          // Action 1 (Remove / Stop / Open Terminal / Restart / Run Fix)
           Rectangle {
             radius: Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(6)
             color: remArea.containsMouse ? Util.alpha(view.accent, 0.92) : view.accent
             implicitWidth: remLbl.implicitWidth + Style.space(18); implicitHeight: Style.space(34)
             opacity: view.busy ? 0.5 : 1.0
             Text { id: remLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "\u{F01B4}  " + view.primaryActionLabel; color: view.bg; font.family: view.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-            MouseArea { id: remArea; anchors.fill: parent; hoverEnabled: true; enabled: !view.busy; cursorShape: Qt.PointingHandCursor; onClicked: view.actionRequested("remove", view.selectedItemsList()) }
+            MouseArea {
+              id: remArea; anchors.fill: parent; hoverEnabled: true; enabled: !view.busy; cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (view.primaryNeedsConfirm) {
+                  view.pendingConfirmAction = "remove"
+                  view.previewOpen = true
+                  view.previewMode = "remove"
+                  view.previewRequested("remove", view.selectedItemsList())
+                } else {
+                  view.actionRequested("remove", view.selectedItemsList())
+                }
+              }
+            }
           }
 
           // Action 2 (Remove Permanently / Force Kill / Git Pull / Stop Service)
@@ -959,7 +982,7 @@ Item {
               id: permArea; anchors.fill: parent; hoverEnabled: true; enabled: !view.busy; cursorShape: Qt.PointingHandCursor
               onClicked: {
                 if (view.secondaryNeedsConfirm) {
-                  view.confirmPermanent = true
+                  view.pendingConfirmAction = "remove-permanent"
                   view.previewOpen = true
                   view.previewMode = "remove-permanent"
                   view.previewRequested("remove-permanent", view.selectedItemsList())
@@ -983,7 +1006,7 @@ Item {
         }
       }
 
-      // Inline confirmation for destructive secondary action
+      // Inline confirmation for destructive / privileged actions (shows concrete command preview above!)
       Row {
         visible: view.confirmPermanent
         anchors.fill: parent; anchors.leftMargin: Style.space(14); anchors.rightMargin: Style.space(14); spacing: Style.space(10)
@@ -991,7 +1014,7 @@ Item {
           anchors.verticalCenter: parent.verticalCenter
           width: parent.width - confirmBtns.implicitWidth - Style.space(10)
           textFormat: Text.PlainText; wrapMode: Text.Wrap
-          text: view.secondaryActionLabel + " on " + view.selectedCount + " selected item(s)?"
+          text: (view.pendingConfirmAction === "remove" ? view.primaryActionLabel : view.secondaryActionLabel) + " on " + view.selectedCount + " selected item(s)? Review exact plan above."
           color: view.fg; font.family: view.fontFamily; font.pixelSize: Style.font.caption; font.bold: true
         }
         Row {
@@ -1000,8 +1023,16 @@ Item {
             radius: Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(6)
             color: yesPermArea.containsMouse ? view.danger : Util.alpha(view.danger, 0.88)
             implicitWidth: yesPermLbl.implicitWidth + Style.space(18); implicitHeight: Style.space(34)
-            Text { id: yesPermLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Confirm " + view.secondaryActionLabel; color: view.bg; font.family: view.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-            MouseArea { id: yesPermArea; anchors.fill: parent; hoverEnabled: true; enabled: !view.busy; cursorShape: Qt.PointingHandCursor; onClicked: { view.confirmPermanent = false; view.previewOpen = false; view.actionRequested("remove-permanent", view.selectedItemsList()) } }
+            Text { id: yesPermLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Confirm " + (view.pendingConfirmAction === "remove" ? view.primaryActionLabel : view.secondaryActionLabel); color: view.bg; font.family: view.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+            MouseArea {
+              id: yesPermArea; anchors.fill: parent; hoverEnabled: true; enabled: !view.busy; cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                var act = view.pendingConfirmAction || "remove-permanent"
+                view.pendingConfirmAction = ""
+                view.previewOpen = false
+                view.actionRequested(act, view.selectedItemsList())
+              }
+            }
           }
           Rectangle {
             radius: Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(6)
@@ -1009,7 +1040,7 @@ Item {
             border.width: 1; border.color: Util.alpha(view.fg, 0.30)
             implicitWidth: noPermLbl.implicitWidth + Style.space(18); implicitHeight: Style.space(34)
             Text { id: noPermLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: view.t("win.cancelBtn"); color: view.fg; font.family: view.fontFamily; font.pixelSize: Style.font.caption }
-            MouseArea { id: noPermArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { view.confirmPermanent = false; view.previewOpen = false } }
+            MouseArea { id: noPermArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { view.pendingConfirmAction = ""; view.previewOpen = false } }
           }
         }
       }

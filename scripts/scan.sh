@@ -20,6 +20,7 @@ case "$STALE_DAYS" in ''|*[!0-9]*) STALE_DAYS=30 ;; esac
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/stale-bot"
 KEPT_FILE="$STATE_DIR/kept.tsv"
 mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 
 now=$(date +%s)
 
@@ -76,7 +77,7 @@ emit_error() {
 scan_large_files() {
   local title="Stale large files"
   local tmp_tsv
-  tmp_tsv=$(mktemp)
+  tmp_tsv=$(mktemp "$STATE_DIR/scan.XXXXXX")
   trap 'rm -f "$tmp_tsv"' RETURN
 
   # Build array of scan roots from PROJECT_DIRS_CSV if passed (defaults to $HOME when "~" or empty)
