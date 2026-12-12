@@ -9,7 +9,7 @@ import qs.Ui
 
 // Multi-mode Omarchy corner companion (Sweep | Dev | Doctor | Focus)
 // + Hyprland-tiled multi-select results window + keyboard arrow navigation + visual folder browser.
-// Keybind: SUPER + SHIFT + C (omarchy-shell shell toggle usv.stale-bot)
+// Keybind: SUPER + SHIFT + C (omarchy-shell shell toggle io.github.youssofashraf.omarchy-bot)
 Item {
   id: root
 
@@ -71,7 +71,7 @@ Item {
   // ---- Persistent Customizable Settings (~/.config/omarchy/stale-bot.json) ----
   property string corner: "bottom-right"
   property real botScale: 1.0
-  property string botName: "Stale Bot"
+  property string botName: "Omarchy Bot"
   property string accentOverride: ""
   property string wardrobe: "auto"       // "auto" | "classic" | "shades" | "cats" | "crown" | "wizard" | "halo"
   property string personality: "buddy"   // "buddy" | "janitor" | "cyber" | "zen"
@@ -115,7 +115,7 @@ Item {
   property string savedWardrobe: "auto"
   property string draftCorner: "bottom-right"
   property real draftBotScale: 1.0
-  property string draftBotName: "Stale Bot"
+  property string draftBotName: "Omarchy Bot"
   property string draftAccentOverride: ""
   property string draftWardrobe: "auto"
   property string draftPersonality: "buddy"
@@ -941,7 +941,7 @@ Item {
     root.botState = "thinking"
     idleSleepTimer.stop()
     if (root.shell && typeof root.shell.hide === "function")
-      root.shell.hide((root.manifest && root.manifest.id) || "io.github.youssofashraf.stale-bot")
+      root.shell.hide((root.manifest && root.manifest.id) || "io.github.youssofashraf.omarchy-bot")
   }
 
   function toggle() {
@@ -1366,7 +1366,7 @@ Item {
     id: botWindow
     visible: root.opened
     color: "transparent"
-    WlrLayershell.namespace: "omarchy-stale-bot"
+    WlrLayershell.namespace: "omarchy-bot"
     WlrLayershell.layer: WlrLayer.Overlay
     // Exclusive keyboard focus while bot menu/editor is active so arrow keys work immediately on SUPER+SHIFT+C;
     // None while tiled ResultsView or Mini Pet Mode is active so user apps own keyboard focus!

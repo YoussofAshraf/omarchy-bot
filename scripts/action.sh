@@ -284,7 +284,7 @@ for row in "${ITEM_ROWS[@]}"; do
       ;;
 
     omarchy-plugins)
-      if [[ ! "$path" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || [ "$path" = "usv.stale-bot" ] || [ "$path" = "io.github.youssofashraf.stale-bot" ]; then
+      if [[ ! "$path" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || [ "$path" = "usv.stale-bot" ] || [ "$path" = "io.github.youssofashraf.stale-bot" ] || [ "$path" = "io.github.youssofashraf.omarchy-bot" ]; then
         add_fail "$id" "Invalid or protected plugin ID"; continue
       fi
       if [ "$ACTION" = "remove" ]; then

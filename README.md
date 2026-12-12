@@ -1,8 +1,8 @@
-# Stale Bot
+# Omarchy Bot
 
 An animated, keyboard-first **6-mode corner companion** for **Omarchy Quattro** — combining a Hyprland-tiled stale-file & cache sweeper, Dev Radar, System Doctor, Focus Buddy, universal Omarchy Plugin Launcher, and AI Agent Launcher (with an automatic Desktop vs CLI chooser) wrapped in a gamified desktop companion.
 
-![Stale Bot hero preview](preview.png)
+![Omarchy Bot hero preview](preview.png)
 
 ## Highlights
 
@@ -14,7 +14,7 @@ An animated, keyboard-first **6-mode corner companion** for **Omarchy Quattro** 
   5. **Plugins Launcher:** Open any installed Omarchy plugin (overlays, panels, menus, bar widgets) with `/` quick filter, `All` / `3rd` / `Core` chips, star favorites (`★`), and automatic enable-on-launch.
   6. **AI Agents Launcher:** Auto-discovers installed AI Desktop apps and CLI tools (Claude, T3 Code, Antigravity, Gemini, Codex, OpenCode, Cursor, Windsurf, Hermes, Ollama, Pi, Aider, Copilot, Goose, SurfSense, LM Studio, and more). When **both Desktop and CLI** are installed, presents a keyboard-navigable **Desktop App vs CLI Terminal** chooser (`1` / `2` or `←`/`→` + `Enter`).
 
-![Stale Bot 6 modes showcase](docs/showcase-modes.png)
+![Omarchy Bot 6 modes showcase](docs/showcase-modes.png)
 
 - **Native Hyprland-Tiled Results Window:** Opens in your active tiling / dwindle / scrolling layout while the bot stays in the corner saying *"here you are"* and tracking your cursor. Multi-select rows to **Remove**, **Remove permanently** (with inline confirmation + `Preview cmd` exact bash command drawer), or **Keep**. The results window stays open after every action until you close it, and closing it returns the bot to its menu.
 - **Visual Target-Folder Picker:** Toggle scanned folders (`~/Projects`, `~/Work`, `~/Downloads`, etc.) or drill down into subdirectories right inside the results window — no manual path typing.
@@ -25,29 +25,29 @@ An animated, keyboard-first **6-mode corner companion** for **Omarchy Quattro** 
   - **Universal Instant Search (`/`):** Fuzzy-jump across all scans, Dev/Doctor checks, Focus sprints (`25m`), installed plugins, and AI agents from one bar.
   - **Mini Pet Mode (`p`):** Collapse the bubble and pin the animated bot to any corner without stealing keyboard focus.
 
-![Stale Bot wardrobe, universal search, and Mini Pet Mode](docs/showcase-customize.png)
+![Omarchy Bot wardrobe, universal search, and Mini Pet Mode](docs/showcase-customize.png)
 
 ## Installation
 
 Install directly with the Omarchy CLI:
 
 ```bash
-omarchy plugin add https://github.com/YoussofAshraf/omarchy-stale-bot
+omarchy plugin add https://github.com/YoussofAshraf/omarchy-bot
 omarchy restart shell
 ```
 
 ### Add a Hyprland Keybinding (Optional)
 
-Stale Bot never modifies your Hyprland configuration automatically. To summon it with `SUPER + SHIFT + C`, add this line to `~/.config/hypr/bindings.lua` and run `hyprctl reload`:
+Omarchy Bot never modifies your Hyprland configuration automatically. To summon it with `SUPER + SHIFT + C`, add this line to `~/.config/hypr/bindings.lua` and run `hyprctl reload`:
 
 ```lua
-o.bind("SUPER + SHIFT + C", "Stale Bot", { panel = "io.github.youssofashraf.stale-bot" })
+o.bind("SUPER + SHIFT + C", "Omarchy Bot", { panel = "io.github.youssofashraf.omarchy-bot" })
 ```
 
 You can also summon or toggle it directly from the terminal:
 
 ```bash
-omarchy-shell shell toggle io.github.youssofashraf.stale-bot
+omarchy-shell shell toggle io.github.youssofashraf.omarchy-bot
 ```
 
 ## Keyboard Shortcuts
@@ -90,7 +90,7 @@ omarchy-shell shell toggle io.github.youssofashraf.stale-bot
 ## Removal
 
 ```bash
-omarchy plugin remove io.github.youssofashraf.stale-bot
+omarchy plugin remove io.github.youssofashraf.omarchy-bot
 omarchy restart shell
 ```
 

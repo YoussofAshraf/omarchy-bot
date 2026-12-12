@@ -704,7 +704,7 @@ for p in plist:
     if p.get("firstParty", False):
         continue
     pid = p.get("id", "")
-    if not pid or pid in ("usv.stale-bot", "io.github.youssofashraf.stale-bot"):
+    if not pid or pid in ("usv.stale-bot", "io.github.youssofashraf.stale-bot", "io.github.youssofashraf.omarchy-bot"):
         continue
     pdir = os.path.join(plugins_dir, pid)
     if not os.path.isdir(pdir):

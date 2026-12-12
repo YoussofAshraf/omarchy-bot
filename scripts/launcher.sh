@@ -152,7 +152,7 @@ def list_plugins():
     plugins = []
     for p in raw:
         pid = p.get("id", "")
-        if not pid or pid == "io.github.youssofashraf.stale-bot" or pid == "usv.stale-bot":
+        if not pid or pid in ("io.github.youssofashraf.omarchy-bot", "io.github.youssofashraf.stale-bot", "usv.stale-bot"):
             continue
         kinds = p.get("kinds") or []
         if kinds == ["bar"]:
